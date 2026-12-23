@@ -953,6 +953,17 @@ let activeOrderChallenge = null;
 let orderSelection = [];
 let orderResult = null;
 const visualAnswers = {};
+let cloudUser = null;
+let cloudStatus = "loading";
+let cloudStatusDetail = "";
+let cloudSaveTimer = null;
+let suppressCloudSave = false;
+let authView = {
+  mode: "login",
+  busy: false,
+  message: "",
+  messageTone: "neutral",
+};
 
 function freshState() {
   return {
@@ -1098,6 +1109,299 @@ function saveState() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (error) {
     console.warn("无法保存练习进度。", error);
+  }
+  if (!suppressCloudSave) scheduleCloudSave();
+}
+
+function cloudStatusLabel(status) {
+  const labels = {
+    loading: "正在读取账号",
+    saving: "正在同步",
+    saved: "云端已同步",
+    offline: "仅保存在本机",
+    error: "云同步失败",
+  };
+  return labels[status] || "账号进度";
+}
+
+function setCloudStatus(status, detail = "") {
+  cloudStatus = status;
+  cloudStatusDetail = detail;
+  document.querySelectorAll("[data-sync-status]").forEach((element) => {
+    element.dataset.status = status;
+    element.textContent = cloudStatusLabel(status);
+    element.title = detail || cloudStatusLabel(status);
+  });
+}
+
+function scheduleCloudSave() {
+  if (
+    suppressCloudSave ||
+    !cloudUser ||
+    !window.SeismicCloud ||
+    typeof window.SeismicCloud.saveProgress !== "function"
+  ) {
+    return;
+  }
+  window.clearTimeout(cloudSaveTimer);
+  if (navigator.onLine === false) {
+    setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
+    return;
+  }
+  setCloudStatus("saving", "本机已保存，正在同步到账号。");
+  cloudSaveTimer = window.setTimeout(flushCloudSave, 850);
+}
+
+async function flushCloudSave() {
+  window.clearTimeout(cloudSaveTimer);
+  if (!cloudUser || !window.SeismicCloud) return false;
+  if (navigator.onLine === false) {
+    setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
+    return false;
+  }
+  const snapshot = JSON.parse(JSON.stringify(state));
+  try {
+    const { error } = await window.SeismicCloud.saveProgress(
+      cloudUser.id,
+      snapshot,
+    );
+    if (error) throw error;
+    setCloudStatus("saved", `已于 ${new Date().toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })} 保存到账号。`);
+    return true;
+  } catch (error) {
+    console.error("Cloud save failed:", error);
+    setCloudStatus("error", "云端保存失败；进度仍保存在本机，下一次修改时会重试。");
+    return false;
+  }
+}
+
+function hasMeaningfulProgress(candidate) {
+  if (!candidate) return false;
+  return Boolean(
+    candidate.totalAnswers > 0 ||
+      candidate.history?.length ||
+      Object.keys(candidate.pausedSessions || {}).length ||
+      candidate.activeSession ||
+      Object.values(candidate.concepts || {}).some(
+        (progress) => progress.seen > 0,
+      ),
+  );
+}
+
+function mergeStates(localState, remoteState) {
+  if (!remoteState) return JSON.parse(JSON.stringify(localState));
+  if (!localState) return JSON.parse(JSON.stringify(remoteState));
+  const result = freshState();
+  result.totalRounds = Math.max(
+    localState.totalRounds || 0,
+    remoteState.totalRounds || 0,
+  );
+  result.mixedRounds = Math.max(
+    localState.mixedRounds || 0,
+    remoteState.mixedRounds || 0,
+  );
+  result.chapterRounds = Object.fromEntries(
+    MODULES.map((module) => [
+      module.id,
+      Math.max(
+        localState.chapterRounds?.[module.id] || 0,
+        remoteState.chapterRounds?.[module.id] || 0,
+      ),
+    ]),
+  );
+  result.totalAnswers = Math.max(
+    localState.totalAnswers || 0,
+    remoteState.totalAnswers || 0,
+  );
+  result.totalScore = Math.max(
+    localState.totalScore || 0,
+    remoteState.totalScore || 0,
+  );
+  result.bestStreak = Math.max(
+    localState.bestStreak || 0,
+    remoteState.bestStreak || 0,
+  );
+  result.preferredMode =
+    localState.preferredMode || remoteState.preferredMode || "mixed";
+
+  CONCEPTS.forEach((concept) => {
+    const localProgress =
+      localState.concepts?.[concept.id] || result.concepts[concept.id];
+    const remoteProgress =
+      remoteState.concepts?.[concept.id] || result.concepts[concept.id];
+    const newer =
+      (remoteProgress.lastRound || 0) > (localProgress.lastRound || 0)
+        ? remoteProgress
+        : localProgress;
+    const errorCounts = {};
+    new Set([
+      ...Object.keys(localProgress.errorCounts || {}),
+      ...Object.keys(remoteProgress.errorCounts || {}),
+    ]).forEach((key) => {
+      errorCounts[key] = Math.max(
+        localProgress.errorCounts?.[key] || 0,
+        remoteProgress.errorCounts?.[key] || 0,
+      );
+    });
+    const dueCandidates = [localProgress.dueAt, remoteProgress.dueAt]
+      .filter(Boolean)
+      .sort();
+    result.concepts[concept.id] = {
+      mastery: Math.max(
+        localProgress.mastery || 0,
+        remoteProgress.mastery || 0,
+      ),
+      seen: Math.max(
+        localProgress.seen || 0,
+        remoteProgress.seen || 0,
+      ),
+      dueRound: Math.max(
+        localProgress.dueRound || 1,
+        remoteProgress.dueRound || 1,
+      ),
+      dueAt: dueCandidates[0] || new Date().toISOString(),
+      lastRound: Math.max(
+        localProgress.lastRound || 0,
+        remoteProgress.lastRound || 0,
+      ),
+      lastResult: newer.lastResult || null,
+      variantCursor: Math.max(
+        localProgress.variantCursor || 0,
+        remoteProgress.variantCursor || 0,
+      ),
+      lastMasteryDate: [localProgress.lastMasteryDate, remoteProgress.lastMasteryDate]
+        .filter(Boolean)
+        .sort()
+        .at(-1) || null,
+      errorCounts,
+    };
+  });
+
+  const historyByKey = new Map();
+  [
+    ...(remoteState.history || []),
+    ...(localState.history || []),
+  ].forEach((entry) => {
+    const key = `${entry.completedAt || "unknown"}|${entry.mode || "mixed"}|${entry.chapterId || ""}|${entry.round}`;
+    historyByKey.set(key, entry);
+  });
+  result.history = [...historyByKey.values()]
+    .sort((a, b) =>
+      String(a.completedAt || "").localeCompare(String(b.completedAt || "")),
+    )
+    .slice(-30);
+
+  const sessions = {};
+  [remoteState, localState].forEach((candidate) => {
+    Object.entries(candidate.pausedSessions || {}).forEach(([key, session]) => {
+      if (normalizeSession(session)) sessions[key] = session;
+    });
+    if (normalizeSession(candidate.activeSession)) {
+      sessions[sessionKey(candidate.activeSession)] = candidate.activeSession;
+    }
+  });
+  result.activeSession = normalizeSession(
+    localState.activeSession || remoteState.activeSession || null,
+  );
+  if (result.activeSession) {
+    delete sessions[sessionKey(result.activeSession)];
+  }
+  result.pausedSessions = sessions;
+  return result;
+}
+
+async function enterAccount(user, authEvent = "") {
+  cloudUser = user;
+  setCloudStatus("loading", "正在读取账号里的学习进度。");
+  try {
+    const { data, error } = await window.SeismicCloud.loadProgress(user.id);
+    if (error) throw error;
+    const remoteState = data?.state || null;
+    const localCanMigrate =
+      !state.ownerId ||
+      state.ownerId === user.id;
+    let nextState;
+    let shouldUpload = false;
+
+    if (remoteState) {
+      if (localCanMigrate && hasMeaningfulProgress(state)) {
+        nextState = mergeStates(state, remoteState);
+        shouldUpload = true;
+        authView.message = "已将本机进度与账号进度合并。";
+        authView.messageTone = "success";
+      } else {
+        nextState = JSON.parse(JSON.stringify(remoteState));
+      }
+    } else if (localCanMigrate) {
+      nextState = JSON.parse(JSON.stringify(state));
+      shouldUpload = true;
+    } else {
+      nextState = freshState();
+      shouldUpload = true;
+    }
+
+    nextState.ownerId = user.id;
+    suppressCloudSave = true;
+    state = nextState;
+    saveState();
+    suppressCloudSave = false;
+    setCloudStatus("saved");
+    if (shouldUpload) await flushCloudSave();
+    if (state.activeSession) renderQuiz();
+    else renderHome();
+  } catch (error) {
+    console.error("Unable to load account progress:", error);
+    setCloudStatus(
+      "error",
+      "账号已经登录，但暂时无法读取云端进度。请稍后刷新重试。",
+    );
+    renderHome();
+  }
+}
+
+async function bootApplication() {
+  if (!window.SeismicCloud) {
+    authView.mode = "error";
+    authView.message = "云端组件没有加载成功，请刷新页面重试。";
+    authView.messageTone = "error";
+    renderAuthScreen();
+    return;
+  }
+  renderAuthScreen("loading");
+  window.SeismicCloud.onAuthStateChange(async (event, session) => {
+    if (event === "PASSWORD_RECOVERY") {
+      authView.mode = "reset";
+      authView.message = "邮箱验证成功，请为账号设置一个新密码。";
+      authView.messageTone = "success";
+      renderAuthScreen();
+      return;
+    }
+    if (event === "SIGNED_OUT" || !session?.user) {
+      cloudUser = null;
+      window.clearTimeout(cloudSaveTimer);
+      authView.mode = "login";
+      authView.message = event === "SIGNED_OUT" ? "你已安全退出当前账号。" : "";
+      authView.messageTone = event === "SIGNED_OUT" ? "success" : "neutral";
+      renderAuthScreen();
+      return;
+    }
+    if (!cloudUser || cloudUser.id !== session.user.id) {
+      await enterAccount(session.user, event);
+    }
+  });
+
+  const { data, error } = await window.SeismicCloud.getSession();
+  if (error) {
+    console.error("Unable to restore session:", error);
+  }
+  if (data?.session?.user) {
+    if (!cloudUser) await enterAccount(data.session.user, "INITIAL_SESSION");
+  } else {
+    renderAuthScreen();
   }
 }
 
@@ -1508,6 +1812,189 @@ function showToast(message) {
   }, 2400);
 }
 
+function authErrorMessage(error) {
+  const message = String(error?.message || error || "");
+  const lower = message.toLowerCase();
+  if (lower.includes("invalid login credentials")) {
+    return "邮箱或密码不正确，请重新检查。";
+  }
+  if (lower.includes("email not confirmed")) {
+    return "邮箱还没有确认，请先打开注册确认邮件。";
+  }
+  if (lower.includes("user already registered")) {
+    return "这个邮箱已经注册过，请直接登录或找回密码。";
+  }
+  if (lower.includes("password should be at least")) {
+    return "密码至少需要 8 位。";
+  }
+  if (lower.includes("rate limit") || lower.includes("too many")) {
+    return "操作过于频繁，请稍等一分钟再试。";
+  }
+  if (lower.includes("unable to validate email") || lower.includes("invalid email")) {
+    return "请输入有效的邮箱地址。";
+  }
+  if (lower.includes("network") || lower.includes("fetch")) {
+    return "网络连接失败，请检查网络后再试。";
+  }
+  return message || "操作没有成功，请稍后重试。";
+}
+
+function renderAuthScreen(statusOverride = "") {
+  const mode = authView.mode;
+  const busy = Boolean(authView.busy);
+  const loading = mode === "loading" || statusOverride === "loading";
+  const hasLocalProgress =
+    hasMeaningfulProgress(state) && !state.ownerId;
+  const hasCachedAccountProgress =
+    hasMeaningfulProgress(state) && Boolean(state.ownerId);
+  const messageClass =
+    authView.messageTone === "error"
+      ? "auth-message error"
+      : authView.messageTone === "success"
+        ? "auth-message success"
+        : "auth-message";
+  let form = "";
+
+  if (loading) {
+    form = `
+      <div class="auth-loading" role="status">
+        <span class="auth-spinner" aria-hidden="true"></span>
+        <strong>正在连接你的学习进度</strong>
+        <p>请稍候，正在检查登录状态。</p>
+      </div>
+    `;
+  } else if (mode === "error") {
+    form = `
+      <div class="auth-form-head">
+        <p class="eyebrow">Connection problem</p>
+        <h2>暂时无法连接云端</h2>
+        <p>${authView.message}</p>
+      </div>
+      <button class="button button-primary button-wide" type="button" data-action="reload-page">重新加载</button>
+    `;
+  } else if (mode === "reset") {
+    form = `
+      <form data-auth-form="reset" class="auth-form">
+        <div class="auth-form-head">
+          <p class="eyebrow">Reset password</p>
+          <h2>设置新密码</h2>
+          <p>请输入至少 8 位的新密码。设置后会自动进入账号。</p>
+        </div>
+        ${authView.message ? `<div class="${messageClass}" role="status">${authView.message}</div>` : ""}
+        <label class="auth-field">
+          <span>新密码</span>
+          <input type="password" name="password" autocomplete="new-password" minlength="8" required placeholder="至少 8 位" ${busy ? "disabled" : ""}>
+        </label>
+        <label class="auth-field">
+          <span>再输入一次</span>
+          <input type="password" name="confirmPassword" autocomplete="new-password" minlength="8" required placeholder="确认新密码" ${busy ? "disabled" : ""}>
+        </label>
+        <button class="button button-primary button-wide" type="submit" ${busy ? "disabled" : ""}>${busy ? "正在保存…" : "保存新密码"}</button>
+      </form>
+    `;
+  } else if (mode === "forgot") {
+    form = `
+      <form data-auth-form="forgot" class="auth-form">
+        <div class="auth-form-head">
+          <p class="eyebrow">Password recovery</p>
+          <h2>找回密码</h2>
+          <p>输入注册邮箱，我们会发送一封密码重置邮件。</p>
+        </div>
+        ${authView.message ? `<div class="${messageClass}" role="status">${authView.message}</div>` : ""}
+        <label class="auth-field">
+          <span>邮箱</span>
+          <input type="email" name="email" autocomplete="email" value="${escapeHtml(authView.lastEmail || "")}" required placeholder="name@example.com" ${busy ? "disabled" : ""}>
+        </label>
+        <button class="button button-primary button-wide" type="submit" ${busy ? "disabled" : ""}>${busy ? "正在发送…" : "发送重置邮件"}</button>
+        <button class="button button-quiet button-wide" type="button" data-action="auth-mode" data-auth-mode="login">返回登录</button>
+      </form>
+    `;
+  } else {
+    const isRegister = mode === "register";
+    form = `
+      <form data-auth-form="${isRegister ? "register" : "login"}" class="auth-form">
+        <div class="auth-form-head">
+          <p class="eyebrow">${isRegister ? "Create account" : "Welcome back"}</p>
+          <h2>${isRegister ? "创建学习账号" : "登录后继续练习"}</h2>
+          <p>${isRegister ? "账号进度会独立保存，并在不同设备间同步。" : "换一台设备或重新打开网页，也能接着原来的内容练习。"}</p>
+        </div>
+        ${authView.message ? `<div class="${messageClass}" role="status">${authView.message}</div>` : ""}
+        <label class="auth-field">
+          <span>邮箱账号</span>
+          <input type="email" name="email" autocomplete="email" value="${escapeHtml(authView.lastEmail || "")}" required placeholder="name@example.com" ${busy ? "disabled" : ""}>
+        </label>
+        <label class="auth-field">
+          <span>密码</span>
+          <input type="password" name="password" autocomplete="${isRegister ? "new-password" : "current-password"}" minlength="8" required placeholder="至少 8 位" ${busy ? "disabled" : ""}>
+        </label>
+        ${
+          isRegister
+            ? `
+              <label class="auth-field">
+                <span>确认密码</span>
+                <input type="password" name="confirmPassword" autocomplete="new-password" minlength="8" required placeholder="再次输入密码" ${busy ? "disabled" : ""}>
+              </label>
+            `
+            : ""
+        }
+        <button class="button button-primary button-wide" type="submit" ${busy ? "disabled" : ""}>${busy ? "请稍候…" : isRegister ? "注册并保存进度" : "登录"}</button>
+        ${
+          isRegister
+            ? `<p class="auth-tip">注册后需要打开邮箱确认链接。确认完成会自动回到本页，并合并当前浏览器里的进度。</p>`
+            : `<button class="auth-text-button" type="button" data-action="auth-mode" data-auth-mode="forgot">忘记密码？</button>`
+        }
+      </form>
+    `;
+  }
+
+  app.innerHTML = `
+    <main class="auth-shell">
+      <header class="auth-topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none"><path d="M3 17h5l2.5-8 4.2 15 3.4-19 3.3 16 2.3-8 2 4H29" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="brand-copy"><strong>Seismic Recall</strong><span>账号版 · 云端进度</span></span>
+        </div>
+        <span class="auth-secure-note">受保护的个人进度</span>
+      </header>
+      <section class="auth-layout">
+        <div class="auth-story">
+          <p class="eyebrow">Your progress follows you</p>
+          <h1>把练过的每一轮<br />稳稳留在账号里</h1>
+          <p>登录后，混合练习、章节进度、理解工坊中的掌握度和未完成轮次都能跨设备继续。</p>
+          <div class="auth-benefits">
+            <span><b>01</b>服务器保存掌握度、错题和复习时间</span>
+            <span><b>02</b>首次登录自动合并当前浏览器里的进度</span>
+            <span><b>03</b>每位用户只能访问自己的学习记录</span>
+          </div>
+        </div>
+        <section class="auth-card">
+          ${
+            !loading && mode !== "error" && mode !== "reset"
+              ? `
+                <div class="auth-tabs" role="tablist" aria-label="账号操作">
+                  <button type="button" role="tab" aria-selected="${mode === "login"}" data-action="auth-mode" data-auth-mode="login">登录</button>
+                  <button type="button" role="tab" aria-selected="${mode === "register"}" data-action="auth-mode" data-auth-mode="register">注册</button>
+                </div>
+              `
+              : ""
+          }
+          ${form}
+          ${
+            hasLocalProgress && !loading
+              ? `<div class="local-migration-note"><strong>检测到本机进度</strong><span>首次登录时会自动合并到账号，不会覆盖已有记录。</span></div>`
+              : hasCachedAccountProgress && !loading
+                ? `<div class="local-migration-note"><strong>本机保留上次账号缓存</strong><span>登录同一账号会与云端合并；登录其他账号时会加载那个账号自己的进度。</span></div>`
+              : ""
+          }
+        </section>
+      </section>
+      <footer class="auth-footer">密码由 Supabase Auth 安全处理；网页不会保存或看到你的明文密码。</footer>
+    </main>
+  `;
+}
+
 function renderTopbar(mode = "home") {
   return `
     <header class="topbar">
@@ -1523,6 +2010,9 @@ function renderTopbar(mode = "home") {
         </span>
       </button>
       <div class="top-actions">
+        <span class="sync-pill" data-sync-status data-status="${cloudStatus}" title="${escapeHtml(cloudStatusDetail || cloudStatusLabel(cloudStatus))}">${cloudStatusLabel(cloudStatus)}</span>
+        <span class="account-email" title="${escapeHtml(cloudUser?.email || "当前账号")}">${escapeHtml(cloudUser?.email || "当前账号")}</span>
+        <button class="button button-quiet" type="button" data-action="logout"><span>退出</span></button>
         ${
           mode === "home"
             ? `<button class="button button-quiet" type="button" data-action="reset"><span>清除进度</span></button>`
@@ -2658,6 +3148,128 @@ function resetProgress() {
   showToast("练习进度已清除");
 }
 
+async function handleAuthSubmit(event) {
+  const form = event.target.closest("[data-auth-form]");
+  if (!form) return;
+  event.preventDefault();
+  const mode = form.dataset.authForm;
+  const formData = new FormData(form);
+  const email = String(formData.get("email") || "").trim().toLowerCase();
+  const password = String(formData.get("password") || "");
+  const confirmPassword = String(
+    formData.get("confirmPassword") || "",
+  );
+  authView.lastEmail = email || authView.lastEmail || "";
+  authView.message = "";
+  authView.messageTone = "neutral";
+
+  if (
+    (mode === "register" || mode === "reset") &&
+    password !== confirmPassword
+  ) {
+    authView.message = "两次输入的密码不一致。";
+    authView.messageTone = "error";
+    renderAuthScreen();
+    return;
+  }
+
+  authView.busy = true;
+  renderAuthScreen();
+  try {
+    if (mode === "login") {
+      const { data, error } = await window.SeismicCloud.signIn(
+        email,
+        password,
+      );
+      if (error) throw error;
+      authView.busy = false;
+      if (
+        data.session?.user &&
+        (!cloudUser || cloudUser.id !== data.session.user.id)
+      ) {
+        await enterAccount(data.session.user, "SIGNED_IN");
+      }
+      return;
+    }
+
+    if (mode === "register") {
+      const { data, error } = await window.SeismicCloud.signUp(
+        email,
+        password,
+      );
+      if (error) throw error;
+      authView.busy = false;
+      if (data.session?.user) {
+        await enterAccount(data.session.user, "SIGNED_IN");
+      } else {
+        authView.mode = "login";
+        authView.message =
+          "注册邮件已发送。请打开邮箱中的确认链接，确认后会自动回到本页并合并本机进度。";
+        authView.messageTone = "success";
+        renderAuthScreen();
+      }
+      return;
+    }
+
+    if (mode === "forgot") {
+      const { error } =
+        await window.SeismicCloud.requestPasswordReset(email);
+      if (error) throw error;
+      authView.busy = false;
+      authView.mode = "login";
+      authView.message =
+        "如果该邮箱已注册，重置邮件会在片刻后发出。请检查收件箱和垃圾邮件。";
+      authView.messageTone = "success";
+      renderAuthScreen();
+      return;
+    }
+
+    if (mode === "reset") {
+      const { error } =
+        await window.SeismicCloud.updatePassword(password);
+      if (error) throw error;
+      const sessionResult = await window.SeismicCloud.getSession();
+      authView.busy = false;
+      if (sessionResult.data?.session?.user) {
+        await enterAccount(
+          sessionResult.data.session.user,
+          "PASSWORD_RECOVERY",
+        );
+      } else {
+        authView.mode = "login";
+        authView.message = "新密码已保存，请重新登录。";
+        authView.messageTone = "success";
+        renderAuthScreen();
+      }
+    }
+  } catch (error) {
+    console.error("Authentication action failed:", error);
+    authView.busy = false;
+    authView.message = authErrorMessage(error);
+    authView.messageTone = "error";
+    renderAuthScreen();
+  }
+}
+
+async function handleLogout() {
+  await flushCloudSave();
+  window.clearTimeout(cloudSaveTimer);
+  try {
+    await window.SeismicCloud.signOut();
+  } catch (error) {
+    console.error("Unable to sign out:", error);
+  }
+  cloudUser = null;
+  authView = {
+    mode: "login",
+    busy: false,
+    message: "你已安全退出当前账号。本机进度会保留，重新登录后继续同步。",
+    messageTone: "success",
+    lastEmail: authView.lastEmail || "",
+  };
+  renderAuthScreen();
+}
+
 app.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || button.disabled) return;
@@ -2778,6 +3390,16 @@ app.addEventListener("click", (event) => {
       button.dataset.option,
     );
     renderHome();
+  } else if (action === "auth-mode") {
+    authView.mode = button.dataset.authMode;
+    authView.busy = false;
+    authView.message = "";
+    authView.messageTone = "neutral";
+    renderAuthScreen();
+  } else if (action === "reload-page") {
+    window.location.reload();
+  } else if (action === "logout") {
+    handleLogout();
   } else if (action === "next") {
     nextQuestion();
   }
@@ -2792,6 +3414,21 @@ app.addEventListener("input", (event) => {
   }
   session.recallDraft[Number(event.target.dataset.recallBox)] =
     event.target.value;
+});
+
+app.addEventListener("submit", handleAuthSubmit);
+
+window.addEventListener("online", () => {
+  if (cloudUser) {
+    setCloudStatus("saving", "网络已恢复，正在补齐云端保存。");
+    scheduleCloudSave();
+  }
+});
+
+window.addEventListener("offline", () => {
+  if (cloudUser) {
+    setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
+  }
 });
 
 document.addEventListener("keydown", (event) => {
@@ -2832,8 +3469,4 @@ window.addEventListener("hashchange", () => {
   }
 });
 
-if (state.activeSession) {
-  renderQuiz();
-} else {
-  renderHome();
-}
+bootApplication();
