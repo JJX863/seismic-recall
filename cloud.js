@@ -85,17 +85,30 @@
         .maybeSingle();
     },
 
-    async saveProgress(userId, state) {
-      return client.from("user_progress").upsert(
-        {
-          user_id: userId,
-          state,
-          updated_at: new Date().toISOString(),
-        },
-        {
-          onConflict: "user_id",
-        },
-      );
+    async saveProgress(state, expectedRevision) {
+      return client.rpc("save_user_progress", {
+        p_state: state,
+        p_expected_revision: expectedRevision,
+      });
+    },
+
+    subscribeProgress(userId, callback) {
+      const channel = client
+        .channel(`progress:${userId}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "user_progress",
+            filter: `user_id=eq.${userId}`,
+          },
+          (payload) => callback(payload),
+        )
+        .subscribe();
+      return () => {
+        client.removeChannel(channel);
+      };
     },
   };
 })();

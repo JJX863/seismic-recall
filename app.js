@@ -959,6 +959,11 @@ let cloudStatusDetail = "";
 let cloudSaveTimer = null;
 let cloudRetryTimer = null;
 let cloudRetryAttempt = 0;
+let cloudRevision = 0;
+let cloudSaveInFlight = false;
+let cloudSaveQueued = false;
+let cloudSubscriptionCleanup = null;
+let cloudPullTimer = null;
 let suppressCloudSave = false;
 let authView = {
   mode: "login",
@@ -998,6 +1003,7 @@ function freshState() {
     ),
     history: [],
     activeSession: null,
+    pausedSessions: {},
   };
 }
 
@@ -1043,41 +1049,23 @@ function loadState() {
         ),
       },
       history: Array.isArray(saved.history) ? saved.history : [],
+      pausedSessions:
+        saved.pausedSessions && typeof saved.pausedSessions === "object"
+          ? saved.pausedSessions
+          : {},
     };
-    if (merged.activeSession && isValidSession(merged.activeSession)) {
-      merged.activeSession.mode =
-        merged.activeSession.mode === "chapter" ? "chapter" : "mixed";
-      if (
-        merged.activeSession.mode === "chapter" &&
-        !MODULE_BY_ID.has(merged.activeSession.chapterId)
-      ) {
-        merged.activeSession.mode = "mixed";
-        merged.activeSession.chapterId = null;
-      }
-      merged.activeSession.scheduleRound = Number.isInteger(
-        merged.activeSession.scheduleRound,
-      )
-        ? merged.activeSession.scheduleRound
-        : merged.activeSession.roundNumber;
-      merged.activeSession.shownLearnCards = Array.isArray(
-        merged.activeSession.shownLearnCards,
-      )
-        ? merged.activeSession.shownLearnCards
-        : [];
-      merged.activeSession.hintLevel = Number.isInteger(
-        merged.activeSession.hintLevel,
-      )
-        ? merged.activeSession.hintLevel
-        : 0;
-      const recallDraft = Array.isArray(merged.activeSession.recallDraft)
-        ? merged.activeSession.recallDraft
-        : [];
-      merged.activeSession.recallDraft = Array.from(
-        { length: 4 },
-        (_, index) => recallDraft[index] || "",
-      );
-    } else {
-      merged.activeSession = null;
+    merged.activeSession = normalizeSession(merged.activeSession);
+    const pausedSessions = {};
+    Object.entries(merged.pausedSessions).forEach(([key, stored]) => {
+      const normalized = normalizeSession(stored);
+      if (normalized) pausedSessions[key] = normalized;
+    });
+    merged.pausedSessions = pausedSessions;
+    if (
+      merged.activeSession &&
+      merged.pausedSessions[sessionKey(merged.activeSession)]
+    ) {
+      delete merged.pausedSessions[sessionKey(merged.activeSession)];
     }
     return merged;
   } catch (error) {
@@ -1096,6 +1084,48 @@ function isValidSession(session) {
       item.variant >= 0 &&
       item.variant < CONCEPT_BY_ID.get(item.conceptId).questions.length,
   );
+}
+
+function normalizeSession(session) {
+  if (!isValidSession(session)) return null;
+  session.mode = session.mode === "chapter" ? "chapter" : "mixed";
+  if (
+    session.mode === "chapter" &&
+    !MODULE_BY_ID.has(session.chapterId)
+  ) {
+    session.mode = "mixed";
+    session.chapterId = null;
+  }
+  session.scheduleRound = Number.isInteger(session.scheduleRound)
+    ? session.scheduleRound
+    : session.roundNumber;
+  session.shownLearnCards = Array.isArray(session.shownLearnCards)
+    ? session.shownLearnCards
+    : [];
+  session.hintLevel = Number.isInteger(session.hintLevel)
+    ? session.hintLevel
+    : 0;
+  const recallDraft = Array.isArray(session.recallDraft)
+    ? session.recallDraft
+    : [];
+  session.recallDraft = Array.from(
+    { length: 4 },
+    (_, index) => recallDraft[index] || "",
+  );
+  session.answers = Array.isArray(session.answers)
+    ? session.answers
+    : Array(session.items.length).fill(null);
+  session.currentIndex = Number.isInteger(session.currentIndex)
+    ? Math.max(0, Math.min(session.items.length - 1, session.currentIndex))
+    : 0;
+  session.recallRevealed = Boolean(session.recallRevealed);
+  return session;
+}
+
+function sessionKey(session) {
+  return session.mode === "chapter"
+    ? `chapter:${session.chapterId}`
+    : "mixed";
 }
 
 function chapterNumber(chapterId) {
@@ -1163,20 +1193,58 @@ async function flushCloudSave() {
     setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
     return false;
   }
-  const snapshot = JSON.parse(JSON.stringify(state));
+  if (cloudSaveInFlight) {
+    cloudSaveQueued = true;
+    return false;
+  }
+  cloudSaveInFlight = true;
+  let refreshAfterConflict = false;
   try {
-    const { error } = await window.SeismicCloud.saveProgress(
-      cloudUser.id,
-      snapshot,
+    for (let conflictAttempt = 0; conflictAttempt < 4; conflictAttempt += 1) {
+      const snapshot = JSON.parse(JSON.stringify(state));
+      const { data, error } = await window.SeismicCloud.saveProgress(
+        snapshot,
+        cloudRevision,
+      );
+      if (error) throw error;
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row) throw new Error("云端没有返回保存结果。");
+
+      if (row.conflict) {
+        const merged = mergeStates(state, row.state);
+        merged.ownerId = cloudUser.id;
+        cloudRevision = Number(row.revision || 0);
+        suppressCloudSave = true;
+        state = merged;
+        saveState();
+        suppressCloudSave = false;
+        refreshAfterConflict = true;
+        setCloudStatus(
+          "saving",
+          "检测到另一台设备的更新，正在合并两端进度。",
+        );
+        if (!row.state) continue;
+        continue;
+      }
+
+      cloudRevision = Number(row.revision || cloudRevision);
+      cloudRetryAttempt = 0;
+      setCloudStatus("saved", `已于 ${new Date().toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })} 保存到账号。`);
+      if (refreshAfterConflict && app.querySelector(".home-view")) {
+        renderHome();
+      }
+      return true;
+    }
+    setCloudStatus(
+      "saving",
+      "多台设备正在同时更新，稍后会自动继续合并。",
     );
-    if (error) throw error;
-    cloudRetryAttempt = 0;
-    setCloudStatus("saved", `已于 ${new Date().toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    })} 保存到账号。`);
-    return true;
+    cloudRetryTimer = window.setTimeout(flushCloudSave, 1200);
+    return false;
   } catch (error) {
     console.error("Cloud save failed:", error);
     if (navigator.onLine !== false && cloudRetryAttempt < 3) {
@@ -1194,6 +1262,12 @@ async function flushCloudSave() {
     }
     setCloudStatus("error", "自动重试三次仍未成功；进度已安全保存在本机，可点击状态手动重试。");
     return false;
+  } finally {
+    cloudSaveInFlight = false;
+    if (cloudSaveQueued) {
+      cloudSaveQueued = false;
+      scheduleCloudSave();
+    }
   }
 }
 
@@ -1341,13 +1415,92 @@ function mergeStates(localState, remoteState) {
   return result;
 }
 
+function applyRemoteProgressRow(row) {
+  if (!row || !cloudUser) return false;
+  const incomingRevision = Number(row.revision || 0);
+  if (!incomingRevision || incomingRevision <= cloudRevision || !row.state) {
+    return false;
+  }
+  const mayHaveLocalChanges =
+    cloudStatus !== "saved" || cloudSaveInFlight || cloudSaveQueued;
+  const merged = mergeStates(state, row.state);
+  merged.ownerId = cloudUser.id;
+  cloudRevision = incomingRevision;
+  suppressCloudSave = true;
+  state = merged;
+  saveState();
+  suppressCloudSave = false;
+  setCloudStatus(
+    "saved",
+    "已接收另一台设备的最新进度。",
+  );
+  if (mayHaveLocalChanges) {
+    if (cloudSaveInFlight) cloudSaveQueued = true;
+    else scheduleCloudSave();
+  }
+  if (
+    app.querySelector(".home-view") &&
+    !app.querySelector(".quiz-view")
+  ) {
+    renderHome();
+  }
+  return true;
+}
+
+async function pullCloudProgress({ manual = false } = {}) {
+  if (!cloudUser || !window.SeismicCloud || cloudSaveInFlight) return false;
+  if (navigator.onLine === false) return false;
+  try {
+    const { data, error } = await window.SeismicCloud.loadProgress(
+      cloudUser.id,
+    );
+    if (error) throw error;
+    if (!data) return false;
+    const applied = applyRemoteProgressRow(data);
+    if (manual && !applied) {
+      setCloudStatus("saved", "当前已经是最新进度。");
+    }
+    return applied;
+  } catch (error) {
+    console.warn("Unable to check remote progress:", error);
+    return false;
+  }
+}
+
+function stopCloudSubscriptions() {
+  if (cloudSubscriptionCleanup) {
+    cloudSubscriptionCleanup();
+    cloudSubscriptionCleanup = null;
+  }
+  window.clearInterval(cloudPullTimer);
+  cloudPullTimer = null;
+}
+
+function startCloudSubscriptions(user) {
+  stopCloudSubscriptions();
+  cloudSubscriptionCleanup = window.SeismicCloud.subscribeProgress(
+    user.id,
+    (payload) => {
+      if (payload.eventType === "DELETE") return;
+      applyRemoteProgressRow(payload.new);
+    },
+  );
+  cloudPullTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      pullCloudProgress();
+    }
+  }, 4000);
+}
+
 async function enterAccount(user, authEvent = "") {
   cloudUser = user;
+  stopCloudSubscriptions();
   setCloudStatus("loading", "正在读取账号里的学习进度。");
   try {
     const { data, error } = await window.SeismicCloud.loadProgress(user.id);
     if (error) throw error;
     const remoteState = data?.state || null;
+    cloudRevision = Number(data?.revision || 0);
     const localCanMigrate =
       !state.ownerId ||
       state.ownerId === user.id;
@@ -1378,6 +1531,7 @@ async function enterAccount(user, authEvent = "") {
     suppressCloudSave = false;
     setCloudStatus("saved");
     if (shouldUpload) await flushCloudSave();
+    startCloudSubscriptions(user);
     if (state.activeSession) renderQuiz();
     else renderHome();
   } catch (error) {
@@ -1408,8 +1562,11 @@ async function bootApplication() {
       return;
     }
     if (event === "SIGNED_OUT" || !session?.user) {
+      stopCloudSubscriptions();
       cloudUser = null;
+      cloudRevision = 0;
       window.clearTimeout(cloudSaveTimer);
+      window.clearTimeout(cloudRetryTimer);
       authView.mode = "login";
       authView.message = event === "SIGNED_OUT" ? "你已安全退出当前账号。" : "";
       authView.messageTone = event === "SIGNED_OUT" ? "success" : "neutral";
@@ -3281,12 +3438,15 @@ async function handleAuthSubmit(event) {
 async function handleLogout() {
   await flushCloudSave();
   window.clearTimeout(cloudSaveTimer);
+  window.clearTimeout(cloudRetryTimer);
+  stopCloudSubscriptions();
   try {
     await window.SeismicCloud.signOut();
   } catch (error) {
     console.error("Unable to sign out:", error);
   }
   cloudUser = null;
+  cloudRevision = 0;
   authView = {
     mode: "login",
     busy: false,
@@ -3451,12 +3611,28 @@ window.addEventListener("online", () => {
   if (cloudUser) {
     setCloudStatus("saving", "网络已恢复，正在补齐云端保存。");
     scheduleCloudSave();
+    pullCloudProgress();
   }
 });
 
 window.addEventListener("offline", () => {
   if (cloudUser) {
     setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (cloudUser && document.visibilityState === "visible") {
+    pullCloudProgress();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (
+    cloudUser &&
+    document.visibilityState === "visible"
+  ) {
+    pullCloudProgress();
   }
 });
 
