@@ -957,6 +957,8 @@ let cloudUser = null;
 let cloudStatus = "loading";
 let cloudStatusDetail = "";
 let cloudSaveTimer = null;
+let cloudRetryTimer = null;
+let cloudRetryAttempt = 0;
 let suppressCloudSave = false;
 let authView = {
   mode: "login",
@@ -1144,6 +1146,8 @@ function scheduleCloudSave() {
     return;
   }
   window.clearTimeout(cloudSaveTimer);
+  window.clearTimeout(cloudRetryTimer);
+  cloudRetryAttempt = 0;
   if (navigator.onLine === false) {
     setCloudStatus("offline", "当前没有网络，进度会保留在本机，联网后继续保存。");
     return;
@@ -1166,6 +1170,7 @@ async function flushCloudSave() {
       snapshot,
     );
     if (error) throw error;
+    cloudRetryAttempt = 0;
     setCloudStatus("saved", `已于 ${new Date().toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
@@ -1174,9 +1179,31 @@ async function flushCloudSave() {
     return true;
   } catch (error) {
     console.error("Cloud save failed:", error);
-    setCloudStatus("error", "云端保存失败；进度仍保存在本机，下一次修改时会重试。");
+    if (navigator.onLine !== false && cloudRetryAttempt < 3) {
+      cloudRetryAttempt += 1;
+      setCloudStatus(
+        "saving",
+        `网络暂时不稳定，正在自动重试（${cloudRetryAttempt}/3）。`,
+      );
+      window.clearTimeout(cloudRetryTimer);
+      cloudRetryTimer = window.setTimeout(
+        flushCloudSave,
+        1800 * cloudRetryAttempt,
+      );
+      return false;
+    }
+    setCloudStatus("error", "自动重试三次仍未成功；进度已安全保存在本机，可点击状态手动重试。");
     return false;
   }
+}
+
+async function retryCloudSync() {
+  if (!cloudUser) return;
+  window.clearTimeout(cloudSaveTimer);
+  window.clearTimeout(cloudRetryTimer);
+  cloudRetryAttempt = 0;
+  setCloudStatus("saving", "正在手动重试云端同步。");
+  await flushCloudSave();
 }
 
 function hasMeaningfulProgress(candidate) {
@@ -2010,7 +2037,7 @@ function renderTopbar(mode = "home") {
         </span>
       </button>
       <div class="top-actions">
-        <span class="sync-pill" data-sync-status data-status="${cloudStatus}" title="${escapeHtml(cloudStatusDetail || cloudStatusLabel(cloudStatus))}">${cloudStatusLabel(cloudStatus)}</span>
+        <button class="sync-pill" type="button" data-action="retry-sync" data-sync-status data-status="${cloudStatus}" title="点击重新同步。${escapeHtml(cloudStatusDetail || cloudStatusLabel(cloudStatus))}">${cloudStatusLabel(cloudStatus)}</button>
         <span class="account-email" title="${escapeHtml(cloudUser?.email || "当前账号")}">${escapeHtml(cloudUser?.email || "当前账号")}</span>
         <button class="button button-quiet" type="button" data-action="logout"><span>退出</span></button>
         ${
@@ -3400,6 +3427,8 @@ app.addEventListener("click", (event) => {
     window.location.reload();
   } else if (action === "logout") {
     handleLogout();
+  } else if (action === "retry-sync") {
+    retryCloudSync();
   } else if (action === "next") {
     nextQuestion();
   }

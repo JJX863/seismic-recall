@@ -169,11 +169,13 @@ a:focus-visible {
   align-items: center;
   gap: 6px;
   padding: 5px 9px;
+  border: 0;
   border-radius: 999px;
   color: var(--success);
   background: var(--success-pale);
   font-size: 0.7rem;
   font-weight: 800;
+  cursor: pointer;
 }
 
 .sync-pill::before {
